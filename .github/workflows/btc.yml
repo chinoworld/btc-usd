@@ -1,0 +1,87 @@
+name: BTC USD
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '2-59/5 * * * *'
+
+permissions: {}
+concurrency:
+  group: btc-pages
+  cancel-in-progress: false
+
+jobs:
+  quote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      ready: ${{ steps.fetch.outputs.ready }}
+    steps:
+      - name: Read one BTC/USD quote
+        id: fetch
+        env:
+          API_KEY: ${{ secrets.COINRANKING_API_KEY }}
+        shell: python
+        run: |
+          import datetime, decimal, http.client, json, os, pathlib, time
+
+          key = os.environ.get("API_KEY", "").strip()
+          if not key:
+              print("Waiting for the repository secret.")
+              raise SystemExit(0)
+          btc, usd = "Qwsogvtv82FCd", "yhjMzLPhuIDl"
+          try:
+              conn = http.client.HTTPSConnection("api.coinranking.com", timeout=20)
+              conn.request("GET", f"/v2/coin/{btc}?referenceCurrencyUuid={usd}",
+                           headers={"x-access-token": key, "Accept": "application/json"})
+              reply = conn.getresponse()
+              if reply.status != 200:
+                  raise SystemExit(f"Coinranking HTTP {reply.status}")
+              result = json.loads(reply.read(1000000), parse_float=decimal.Decimal)
+              conn.close()
+              coin = result["data"]["coin"]
+              if result["status"] != "success" or coin["uuid"] != btc or coin["symbol"] != "BTC":
+                  raise ValueError()
+              for row in (result, result["data"], coin):
+                  if row.get("referenceCurrencyUuid", usd) != usd or row.get("referenceCurrencySymbol", "USD") != "USD":
+                      raise ValueError()
+              amount = decimal.Decimal(str(coin["price"]))
+              stamp = coin["priceAt"]
+              if not amount.is_finite() or not 0 < amount < 10000000:
+                  raise ValueError()
+              if type(stamp) is not int or not -120 <= time.time() - stamp < 900:
+                  raise ValueError()
+          except Exception:
+              raise SystemExit("Quote invalid, stale or unavailable. Keeping the last release.") from None
+
+          price = int(amount)
+          site = pathlib.Path("site")
+          site.mkdir()
+          (site / "btc.txt").write_text(f"BTCUSD|{stamp}|{price}\n", encoding="ascii")
+          when = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc)
+          (site / "index.html").write_text(
+              '<!doctype html><meta charset="utf-8"><title>BTC/USD</title>'
+              '<style>body{background:#181412;color:#ffc680;text-align:center;font:18px system-ui;margin:22vh auto}strong{font-size:clamp(42px,10vw,100px)}a{color:inherit}</style>'
+              f'<p>BTC / USD</p><strong>${price:,}</strong><p>{when:%Y-%m-%d %H:%M UTC}</p>'
+              '<a href="https://coinranking.com/">Data provided by Coinranking</a>', encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("ready=yes", file=output)
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.fetch.outputs.ready == 'yes'
+        with:
+          path: site
+
+  publish:
+    needs: quote
+    if: needs.quote.outputs.ready == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - name: Publish the display
+        id: pages
+        uses: actions/deploy-pages@v4
